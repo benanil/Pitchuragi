@@ -17,7 +17,7 @@ Layout: `src/main.c` (app), `src/basis_shim.cpp` (C ABI over the C++ Basis trans
 A one-row thumbnail strip along the bottom edge shows the images in the current folder (decoded on a worker thread, nearest to the view first). Click to open, wheel to scroll, S to hide.
 
 ## Paged texture atlas dumps (AXTP)
-Files starting with the `AXTP` header (`BakedPageHeader`: magic, version, SDL_GPUTextureFormat, pageSize, layers, mips) open as an atlas. Pick the page (layer) with `,` `.` / Up / Down or the page buttons. Supported: BC1-7, ASTC LDR (all block sizes) and the common uncompressed/float formats. Formats the GPU cannot sample are decoded on the CPU. Folder listing recognises `.axtp .page .pages .atlas`; any extension works when opened directly. `tools/make_test_pages.py` writes sample dumps.
+CEngine's scene texture format 
 
 ## Installer
 `cmake --build build` also packs `build/Pitchuragi-Setup.exe` (per-user, no admin; `/S` = silent).
