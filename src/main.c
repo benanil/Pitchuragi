@@ -1356,6 +1356,13 @@ static void thumbs_pump(void) {
     thumbset_t *s = g_ts;
     if (s) {
         int f = (int)g_ts_focus, made = 0;
+        /* evict thumbnails far from the view so GPU memory and pool slots stay bounded */
+        for (int i = 0; i < s->n; i++) {
+            if (s->t[i].state == 4 && (i < f - THUMB_RANGE - 60 || i > f + THUMB_RANGE + 60)) {
+                sg_destroy_view(s->t[i].view); sg_destroy_image(s->t[i].img);
+                s->t[i].state = 0;
+            }
+        }
         int lo = f - THUMB_RANGE < 0 ? 0 : f - THUMB_RANGE, hi = f + THUMB_RANGE >= s->n ? s->n - 1 : f + THUMB_RANGE;
         for (int i = lo; i <= hi && made < 4; i++) {
             thumb_t *t = &s->t[i];
@@ -2233,7 +2240,8 @@ static void draw_viewer(Clay_BoundingBox b) {
 static char g_startup_path[1024];
 
 static void init(void) {
-    sg_setup(&(sg_desc){ .environment = sglue_environment(), .logger.func = slog_func });
+    sg_setup(&(sg_desc){ .environment = sglue_environment(), .logger.func = slog_func,
+                         .image_pool_size = 2048, .view_pool_size = 4096 });   /* default pools (128 images) run out with a big filmstrip */
     basis_init();
     renderer_init();
     font_init(&g_font);
