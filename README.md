@@ -5,7 +5,7 @@ Image viewer in C. sokol_app/sokol_gfx (GL core), Clay for layout/UI, cslug (Slu
 Formats: everything stb_image reads (PNG, JPG, BMP, TGA, GIF incl. animation, PSD, HDR, PIC, PNM),
 Basis Universal (`.basis`, `.ktx2` - ETC1S/UASTC/XUASTC) and DDS (BC1-7 on GPU, common uncompressed/float formats).
 
-Build (Windows, clang + MSVC libs): `./build.ps1` (`-Release` for -O2). Run: `build/pitchuragi.exe <file>` or drop a file on the window.
+Build (Windows, CMake + Ninja + clang): `cmake --preset default; cmake --build build` (`--preset debug` for a debug build in `build-debug/`). Run: `build/pitchuragi.exe <file>` or drop a file on the window.
 
 Keys: Left/Right/PgUp/PgDn/Home/End browse folder, F/0 fit, 1 = 100%, 2 = 200%, +/- or wheel zoom, drag pan,
 double-click toggle fit/100%, I info, T background, N filter, R/G/B/A show a single channel (again = back to RGB), C compress panel, [ ] or Ctrl+wheel mip level, Space play/pause GIF, O open, F11 fullscreen, Esc quit.
@@ -14,7 +14,7 @@ Layout: `src/main.c` (app), `src/basis_shim.cpp` (C ABI over the C++ Basis trans
 `tools/gen_assets.py` (embeds font + Slug shaders into `src/gen_assets.h`), `third_party/` (cloned deps).
 
 ## Installer
-`./build.ps1 -Release; ./build_setup.ps1` -> `build/Pitchuragi-Setup.exe` (per-user, no admin; `/S` = silent).
+`cmake --build build` also packs `build/Pitchuragi-Setup.exe` (per-user, no admin; `/S` = silent).
 Installs to `%LOCALAPPDATA%\Programs\Pitchuragi`, adds Start Menu shortcut, registers .basis/.ktx2/.dds (and "Open with" for the other formats),
 Apps & features uninstall entry. Windows 10/11 does not allow setting defaults programmatically, so setup offers to open
 Settings > Default apps where you pick Pitchuragi for each type.
@@ -25,4 +25,4 @@ resolution 100/75/50/25 %, mipmaps, sRGB, and scope (this image / whole folder).
 CLI: `pitchuragi.exe --compress a.png b.jpg -f etc1s -q 70 -e 2 -s 50 [--no-mips] [--linear]`.
 
 ## Building from scratch
-`tools/fetch_deps.ps1` (clone deps) -> `tools/build_encoder.ps1` (PowerShell 7, one time) -> `./build.ps1 -Release` -> `./build_setup.ps1`.
+`tools/fetch_deps.ps1` (clone deps) -> `cmake --preset default` -> `cmake --build build`. Encoder compiles once (about 40 files), then incremental.

@@ -6,3 +6,5 @@ testdata/*.ktx2
 *.obj
 testdata/t_pic.bmp
 testdata/t_raw.dds
+build-debug/
+testdata/*.ktx2.bak
