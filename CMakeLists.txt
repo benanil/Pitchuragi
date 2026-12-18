@@ -9,6 +9,8 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
+# static CRT: no VC++ redistributable needed on user machines
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
@@ -35,7 +37,6 @@ add_custom_target(gen_assets DEPENDS ${GEN_HEADER})
 
 # ---- Basis Universal transcoder + zstd ----
 add_library(basis_transcoder STATIC
-  src/basis_shim.cpp
   ${BASIS}/transcoder/basisu_transcoder.cpp
   ${BASIS}/zstd/zstd.c)
 target_compile_definitions(basis_transcoder PRIVATE BASISD_SUPPORT_KTX2_ZSTD=1)
@@ -57,6 +58,7 @@ foreach(n ${ENC_NAMES})
   list(APPEND ENC_SRCS ${ENC}/basisu_${n}.cpp)
 endforeach()
 list(APPEND ENC_SRCS
+  src/basis_shim.cpp
   ${ENC}/jpgd.cpp ${ENC}/pvpngreader.cpp
   ${ENC}/3rdparty/basisu_wuffs.cpp ${ENC}/3rdparty/android_astc_decomp.cpp)
 

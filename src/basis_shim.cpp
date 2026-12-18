@@ -1,13 +1,17 @@
 // Thin C ABI around the Basis Universal transcoder (the transcoder itself is C++).
 #include "basis_shim.h"
 #include "../third_party/basis_universal/transcoder/basisu_transcoder.h"
+#include "../third_party/basis_universal/encoder/basisu_gpu_texture.h"
+#include <mutex>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 using namespace basist;
 
-static bool g_init = false;
-static void ensure_init() { if (!g_init) { basisu_transcoder_init(); g_init = true; } }
+static std::once_flag g_once;
+static void ensure_init() { std::call_once(g_once, [] { basisu_transcoder_init(); }); }
+extern "C" void basis_init(void) { ensure_init(); }
 
 static bool is_ktx2(const unsigned char *d, size_t n) {
     static const unsigned char magic[12] = { 0xAB, 'K', 'T', 'X', ' ', '2', '0', 0xBB, '\r', '\n', 0x1A, '\n' };
@@ -72,4 +76,58 @@ extern "C" int basis_transcode_rgba(const unsigned char *data, size_t size, int 
     }
     *err = "not a basis file";
     return 0;
+}
+
+/* Decodes one compressed block to RGBA8 (row-major bw*bh pixels).
+   kind: 1 BC1, 2 BC2, 3 BC3, 4 BC4, 5 BC5, 6 BC6H signed, 7 BC6H unsigned, 8 BC7, 9 ASTC LDR bw x bh. HDR is clamped + sRGB encoded. */
+static unsigned char to_srgb8(float v) {
+    if (!(v > 0.f)) return 0;
+    if (v > 1.f) v = 1.f;
+    v = v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1.f / 2.4f) - 0.055f;
+    return (unsigned char)(v * 255.f + 0.5f);
+}
+
+extern "C" int pitch_unpack_block(int kind, int bw, int bh, const void *blk, unsigned char *out)
+{
+    ensure_init();
+    const int n = bw * bh;
+    if (kind == 6 || kind == 7) {
+        basisu::vec4F px[16];
+        for (int i = 0; i < 16; i++) px[i].set(0, 0, 0, 1);
+        if (!basisu::unpack_block_hdr(kind == 6 ? basisu::texture_format::cBC6HSigned : basisu::texture_format::cBC6HUnsigned, blk, px)) return 0;
+        for (int i = 0; i < 16; i++) {
+            out[i * 4 + 0] = to_srgb8(px[i][0]); out[i * 4 + 1] = to_srgb8(px[i][1]); out[i * 4 + 2] = to_srgb8(px[i][2]); out[i * 4 + 3] = 255;
+        }
+        return 1;
+    }
+    basisu::color_rgba px[144];
+    for (int i = 0; i < n; i++) px[i].set(0, 0, 0, 255);
+    bool ok = true;
+    switch (kind) {
+        case 1: ok = basisu::unpack_block(basisu::texture_format::cBC1, blk, px, false); break;
+        case 2: {
+            ok = basisu::unpack_block(basisu::texture_format::cBC1, (const unsigned char *)blk + 8, px, false);
+            const unsigned char *a = (const unsigned char *)blk;
+            for (int i = 0; i < 16; i++) { int nib = (a[i >> 1] >> ((i & 1) * 4)) & 15; px[i].a = (unsigned char)(nib * 17); }
+            break;
+        }
+        case 3: ok = basisu::unpack_block(basisu::texture_format::cBC3, blk, px, false); break;
+        case 4: ok = basisu::unpack_block(basisu::texture_format::cBC4, blk, px, false);
+                for (int i = 0; i < 16; i++) { px[i].g = px[i].r; px[i].b = px[i].r; px[i].a = 255; } break;
+        case 5: ok = basisu::unpack_block(basisu::texture_format::cBC5, blk, px, false);
+                for (int i = 0; i < 16; i++) {
+                    float x = px[i].r / 127.5f - 1.f, y = px[i].g / 127.5f - 1.f, z2 = 1.f - x * x - y * y;
+                    px[i].b = (unsigned char)((sqrtf(z2 > 0.f ? z2 : 0.f) * 0.5f + 0.5f) * 255.f + 0.5f); px[i].a = 255;
+                } break;
+        case 8: ok = basisu::unpack_block(basisu::texture_format::cBC7, blk, px, false); break;
+        case 9: {
+            basisu::texture_format f = basisu::get_astc_ldr_texture_format((uint32_t)bw, (uint32_t)bh);
+            ok = basisu::unpack_block(f, blk, px, false);
+            break;
+        }
+        default: return 0;
+    }
+    if (!ok) return 0;
+    for (int i = 0; i < n; i++) { out[i * 4] = px[i].r; out[i * 4 + 1] = px[i].g; out[i * 4 + 2] = px[i].b; out[i * 4 + 3] = px[i].a; }
+    return 1;
 }

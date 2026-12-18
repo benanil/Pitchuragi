@@ -15,6 +15,11 @@ int basis_transcode_rgba(const unsigned char *data, size_t size, int level,
                          int *w, int *h, int *level_count, int *has_alpha,
                          const char **kind, unsigned char **out, const char **err);
 void basis_free(void *p);
+void basis_init(void);   /* call once on the main thread before using worker threads */
+
+/* Decodes one compressed block to RGBA8 (bw*bh pixels, row-major). 0 on failure.
+   kind: 1 BC1, 2 BC2, 3 BC3, 4 BC4, 5 BC5, 6 BC6H signed, 7 BC6H unsigned, 8 BC7, 9 ASTC LDR (bw x bh). */
+int pitch_unpack_block(int kind, int bw, int bh, const void *blk, unsigned char *out);
 
 #ifdef __cplusplus
 }

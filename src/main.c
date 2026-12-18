@@ -130,7 +130,7 @@ static int has_ext(const char *name, const char *ext) {
 static int supported_name(const char *name) {
     static const char *exts[] = {
         ".png", ".jpg", ".jpeg", ".bmp", ".tga", ".gif", ".psd", ".hdr", ".pic", ".ppm", ".pgm", ".pnm",
-        ".dds", ".basis", ".ktx2", NULL
+        ".dds", ".basis", ".ktx2", ".axtp", ".page", ".pages", ".atlas", NULL
     };
     for (int i = 0; exts[i]; i++) if (has_ext(name, exts[i])) return 1;
     return 0;
@@ -297,7 +297,8 @@ static const char ui_fs_src[] =
     "  if (u_mode.x > 2.5) t.rgb = pow(clamp(t.rgb, 0.0, 1.0), vec3(1.0 / 2.2));\n"
     "  else if (u_mode.x > 1.5) { vec2 n = t.rg * 2.0 - 1.0; t = vec4(t.rg, sqrt(max(1.0 - dot(n, n), 0.0)) * 0.5 + 0.5, 1.0); }\n"
     "  else if (u_mode.x > 0.5) t = vec4(t.rrr, 1.0);\n"
-    "  if (u_mode.z > 0.5) { float c = u_mode.z < 1.5 ? t.r : (u_mode.z < 2.5 ? t.g : (u_mode.z < 3.5 ? t.b : t.a)); t = vec4(c, c, c, 1.0); }\n"
+    "  if (u_mode.z > 0.5) { float c = u_mode.z < 1.5 ? t.r : (u_mode.z < 2.5 ? t.g : (u_mode.z < 3.5 ? t.b : t.a));"
+    "    t = u_mode.z < 1.5 ? vec4(c, 0.0, 0.0, 1.0) : (u_mode.z < 2.5 ? vec4(0.0, c, 0.0, 1.0) : (u_mode.z < 3.5 ? vec4(0.0, 0.0, c, 1.0) : vec4(c, c, c, 1.0))); }\n"
     "  t.rgb *= t.a;\n"
     "  frag = v_col * t * cov;\n"
     "}\n";
@@ -609,6 +610,8 @@ typedef struct {
     char format[96];             /* human readable */
     size_t file_size;
     int has_alpha;
+    int blk_kind, blk_w, blk_h;  /* block compressed level 0 kept for pixel readout (blk_kind 0 = none) */
+    uint8_t *blk_data;           /* level 0 blocks, owned */
 } image_t;
 
 typedef struct {
@@ -624,6 +627,7 @@ typedef struct {
     char format[96];
     int has_alpha;
     int owns_data;
+    int blk_kind, blk_w, blk_h;  /* set when fmt is block compressed and data holds mips (level 0 first) */
 } decoded_t;
 
 static void set_err(char *err, const char *msg) { snprintf(err, 256, "%s", msg); }
@@ -684,6 +688,177 @@ static float half_to_float(uint16_t h) {
     return s ? -v : v;
 }
 
+/* ---- block compressed helpers (CPU decode through the Basis Universal encoder's gpu_texture code) ---- */
+enum { BK_NONE = 0, BK_BC1, BK_BC2, BK_BC3, BK_BC4, BK_BC5, BK_BC6S, BK_BC6U, BK_BC7, BK_ASTC };
+
+static void blk_from_sg(sg_pixel_format f, int *kind, int *bw, int *bh) {
+    *kind = BK_NONE; *bw = *bh = 4;
+    switch (f) {
+        case SG_PIXELFORMAT_BC1_RGBA: *kind = BK_BC1; break;
+        case SG_PIXELFORMAT_BC2_RGBA: *kind = BK_BC2; break;
+        case SG_PIXELFORMAT_BC3_RGBA: case SG_PIXELFORMAT_BC3_SRGBA: *kind = BK_BC3; break;
+        case SG_PIXELFORMAT_BC4_R: case SG_PIXELFORMAT_BC4_RSN: *kind = BK_BC4; break;
+        case SG_PIXELFORMAT_BC5_RG: case SG_PIXELFORMAT_BC5_RGSN: *kind = BK_BC5; break;
+        case SG_PIXELFORMAT_BC6H_RGBF: *kind = BK_BC6S; break;
+        case SG_PIXELFORMAT_BC6H_RGBUF: *kind = BK_BC6U; break;
+        case SG_PIXELFORMAT_BC7_RGBA: case SG_PIXELFORMAT_BC7_SRGBA: *kind = BK_BC7; break;
+        case SG_PIXELFORMAT_ASTC_4x4_RGBA: case SG_PIXELFORMAT_ASTC_4x4_SRGBA: *kind = BK_ASTC; break;
+        default: break;
+    }
+}
+static int blk_bytes(int kind) { return (kind == BK_BC1 || kind == BK_BC4) ? 8 : 16; }
+static size_t blk_level_size(int kind, int bw, int bh, int w, int h) {
+    return (size_t)((w + bw - 1) / bw) * (size_t)((h + bh - 1) / bh) * (size_t)blk_bytes(kind);
+}
+
+/* decodes one whole level to RGBA8 (w*h*4) */
+static void blk_decode_level(int kind, int bw, int bh, const uint8_t *src, int w, int h, uint8_t *dst) {
+    int nbx = (w + bw - 1) / bw, nby = (h + bh - 1) / bh, bytes = blk_bytes(kind);
+    uint8_t tmp[144 * 4];
+    for (int by = 0; by < nby; by++) {
+        for (int bx = 0; bx < nbx; bx++) {
+            if (!pitch_unpack_block(kind, bw, bh, src + ((size_t)by * nbx + bx) * bytes, tmp))
+                for (int i = 0; i < bw * bh; i++) { tmp[i * 4] = 255; tmp[i * 4 + 1] = 0; tmp[i * 4 + 2] = 255; tmp[i * 4 + 3] = 255; }
+            for (int y = 0; y < bh && by * bh + y < h; y++)
+                for (int x = 0; x < bw && bx * bw + x < w; x++)
+                    memcpy(dst + ((size_t)(by * bh + y) * w + bx * bw + x) * 4, tmp + (y * bw + x) * 4, 4);
+        }
+    }
+}
+
+static int blk_pixel(int kind, int bw, int bh, const uint8_t *lv0, int w, int h, int x, int y, uint8_t out[4]) {
+    if (x < 0 || y < 0 || x >= w || y >= h) return 0;
+    int nbx = (w + bw - 1) / bw;
+    uint8_t tmp[144 * 4];
+    if (!pitch_unpack_block(kind, bw, bh, lv0 + ((size_t)(y / bh) * nbx + x / bw) * blk_bytes(kind), tmp)) return 0;
+    memcpy(out, tmp + ((y % bh) * bw + (x % bw)) * 4, 4);
+    return 1;
+}
+
+/* ---- paged texture atlas dumps ("AXTP"): header + per layer all mips, any SDL_GPUTextureFormat ---- */
+#define PAGE_MAGIC 0x50545841u
+typedef struct { uint32_t magic, version, format, pageSize, layers, mips; } page_header_t;
+
+enum { PX_A8 = 1, PX_R8, PX_RG8, PX_RGBA8, PX_R16, PX_RG16, PX_RGBA16, PX_RGB10A2, PX_B565, PX_B5551, PX_B4444, PX_BGRA8,
+       PX_R8S, PX_RG8S, PX_RGBA8S, PX_R16S, PX_RG16S, PX_RGBA16S, PX_R16F, PX_RG16F, PX_RGBA16F, PX_R32F, PX_RG32F, PX_RGBA32F, PX_R11G11B10 };
+
+typedef struct {
+    const char *name;
+    int kind, bw, bh;            /* block compressed when kind != BK_NONE */
+    int px, bpp;                 /* PX_* converter and bytes per pixel otherwise */
+    sg_pixel_format gpu; float mode;
+} page_fmt_t;
+
+static const int ASTC_BW[14] = { 4, 5, 5, 6, 6, 8, 8, 8, 10, 10, 10, 10, 12, 12 };
+static const int ASTC_BH[14] = { 4, 4, 5, 5, 6, 5, 6, 8, 5, 6, 8, 10, 10, 12 };
+static const char *ASTC_NAME[14] = { "ASTC 4x4", "ASTC 5x4", "ASTC 5x5", "ASTC 6x5", "ASTC 6x6", "ASTC 8x5", "ASTC 8x6", "ASTC 8x8",
+                                     "ASTC 10x5", "ASTC 10x6", "ASTC 10x8", "ASTC 10x10", "ASTC 12x10", "ASTC 12x12" };
+
+/* values are SDL_GPUTextureFormat */
+static int page_get_fmt(uint32_t f, page_fmt_t *o) {
+    memset(o, 0, sizeof *o);
+    o->bw = o->bh = 1; o->gpu = SG_PIXELFORMAT_NONE;
+    switch (f) {
+        case 1:  o->name = "A8";          o->px = PX_A8;      o->bpp = 1; return 1;
+        case 2:  o->name = "R8";          o->px = PX_R8;      o->bpp = 1; return 1;
+        case 3:  o->name = "R8G8";        o->px = PX_RG8;     o->bpp = 2; return 1;
+        case 4: case 52: o->name = f == 4 ? "R8G8B8A8" : "R8G8B8A8 sRGB"; o->px = PX_RGBA8; o->bpp = 4; return 1;
+        case 5:  o->name = "R16";         o->px = PX_R16;     o->bpp = 2; return 1;
+        case 6:  o->name = "R16G16";      o->px = PX_RG16;    o->bpp = 4; return 1;
+        case 7:  o->name = "R16G16B16A16"; o->px = PX_RGBA16; o->bpp = 8; return 1;
+        case 8:  o->name = "R10G10B10A2"; o->px = PX_RGB10A2; o->bpp = 4; return 1;
+        case 9:  o->name = "B5G6R5";      o->px = PX_B565;    o->bpp = 2; return 1;
+        case 10: o->name = "B5G5R5A1";    o->px = PX_B5551;   o->bpp = 2; return 1;
+        case 11: o->name = "B4G4R4A4";    o->px = PX_B4444;   o->bpp = 2; return 1;
+        case 12: case 53: o->name = f == 12 ? "B8G8R8A8" : "B8G8R8A8 sRGB"; o->px = PX_BGRA8; o->bpp = 4; return 1;
+        case 21: o->name = "R8 snorm";    o->px = PX_R8S;     o->bpp = 1; return 1;
+        case 22: o->name = "R8G8 snorm";  o->px = PX_RG8S;    o->bpp = 2; return 1;
+        case 23: o->name = "R8G8B8A8 snorm"; o->px = PX_RGBA8S; o->bpp = 4; return 1;
+        case 24: o->name = "R16 snorm";   o->px = PX_R16S;    o->bpp = 2; return 1;
+        case 25: o->name = "R16G16 snorm"; o->px = PX_RG16S;  o->bpp = 4; return 1;
+        case 26: o->name = "R16G16B16A16 snorm"; o->px = PX_RGBA16S; o->bpp = 8; return 1;
+        case 27: o->name = "R16F";        o->px = PX_R16F;    o->bpp = 2; return 1;
+        case 28: o->name = "R16G16F";     o->px = PX_RG16F;   o->bpp = 4; return 1;
+        case 29: o->name = "R16G16B16A16F"; o->px = PX_RGBA16F; o->bpp = 8; return 1;
+        case 30: o->name = "R32F";        o->px = PX_R32F;    o->bpp = 4; return 1;
+        case 31: o->name = "R32G32F";     o->px = PX_RG32F;   o->bpp = 8; return 1;
+        case 32: o->name = "R32G32B32A32F"; o->px = PX_RGBA32F; o->bpp = 16; return 1;
+        case 33: o->name = "R11G11B10F";  o->px = PX_R11G11B10; o->bpp = 4; return 1;
+        case 13: case 54: o->name = f == 13 ? "BC1" : "BC1 sRGB"; o->kind = BK_BC1; o->bw = o->bh = 4; o->gpu = SG_PIXELFORMAT_BC1_RGBA; return 1;
+        case 14: case 55: o->name = f == 14 ? "BC2" : "BC2 sRGB"; o->kind = BK_BC2; o->bw = o->bh = 4; o->gpu = SG_PIXELFORMAT_BC2_RGBA; return 1;
+        case 15: case 56: o->name = f == 15 ? "BC3" : "BC3 sRGB"; o->kind = BK_BC3; o->bw = o->bh = 4; o->gpu = SG_PIXELFORMAT_BC3_RGBA; return 1;
+        case 16: o->name = "BC4";  o->kind = BK_BC4; o->bw = o->bh = 4; o->gpu = SG_PIXELFORMAT_BC4_R;  o->mode = 1.f; return 1;
+        case 17: o->name = "BC5";  o->kind = BK_BC5; o->bw = o->bh = 4; o->gpu = SG_PIXELFORMAT_BC5_RG; o->mode = 2.f; return 1;
+        case 18: case 57: o->name = f == 18 ? "BC7" : "BC7 sRGB"; o->kind = BK_BC7; o->bw = o->bh = 4; o->gpu = SG_PIXELFORMAT_BC7_RGBA; return 1;
+        case 19: o->name = "BC6H (signed)";   o->kind = BK_BC6S; o->bw = o->bh = 4; o->gpu = SG_PIXELFORMAT_BC6H_RGBF;  o->mode = 3.f; return 1;
+        case 20: o->name = "BC6H (unsigned)"; o->kind = BK_BC6U; o->bw = o->bh = 4; o->gpu = SG_PIXELFORMAT_BC6H_RGBUF; o->mode = 3.f; return 1;
+        default: break;
+    }
+    if ((f >= 63 && f <= 76) || (f >= 77 && f <= 90)) {
+        int i = (int)(f >= 77 ? f - 77 : f - 63);
+        o->name = ASTC_NAME[i]; o->kind = BK_ASTC; o->bw = ASTC_BW[i]; o->bh = ASTC_BH[i];
+        if (i == 0) o->gpu = SG_PIXELFORMAT_ASTC_4x4_RGBA;
+        return 1;
+    }
+    return 0;
+}
+
+static size_t page_level_bytes(const page_fmt_t *f, int w, int h) {
+    if (f->kind) return blk_level_size(f->kind, f->bw, f->bh, w, h);
+    return (size_t)w * h * (size_t)f->bpp;
+}
+
+static float small_float(uint32_t v, int mbits) {
+    uint32_t e = (v >> mbits) & 31, m = v & ((1u << mbits) - 1);
+    float frac = (float)m / (float)(1u << mbits);
+    if (e == 0) return frac * ldexpf(1.f, -14);
+    if (e == 31) return 1.f;
+    return (1.f + frac) * ldexpf(1.f, (int)e - 15);
+}
+
+static uint8_t snorm8(float v) { return f2b(v * 0.5f + 0.5f); }
+
+/* converts one uncompressed pixel to RGBA8 */
+static void page_px(int conv, const uint8_t *s, uint8_t *o) {
+    uint16_t h[4]; float f[4]; uint32_t u;
+    o[3] = 255;
+    switch (conv) {
+        case PX_A8:  o[0] = o[1] = o[2] = 255; o[3] = s[0]; break;
+        case PX_R8:  o[0] = o[1] = o[2] = s[0]; break;
+        case PX_RG8: o[0] = s[0]; o[1] = s[1]; o[2] = 0; break;
+        case PX_RGBA8: memcpy(o, s, 4); break;
+        case PX_BGRA8: o[0] = s[2]; o[1] = s[1]; o[2] = s[0]; o[3] = s[3]; break;
+        case PX_R16: memcpy(h, s, 2); o[0] = o[1] = o[2] = (uint8_t)(h[0] >> 8); break;
+        case PX_RG16: memcpy(h, s, 4); o[0] = (uint8_t)(h[0] >> 8); o[1] = (uint8_t)(h[1] >> 8); o[2] = 0; break;
+        case PX_RGBA16: memcpy(h, s, 8); for (int c = 0; c < 4; c++) o[c] = (uint8_t)(h[c] >> 8); break;
+        case PX_RGB10A2: memcpy(&u, s, 4);
+            o[0] = (uint8_t)((u & 1023) * 255 / 1023); o[1] = (uint8_t)(((u >> 10) & 1023) * 255 / 1023);
+            o[2] = (uint8_t)(((u >> 20) & 1023) * 255 / 1023); o[3] = (uint8_t)((u >> 30) * 85); break;
+        case PX_B565: memcpy(h, s, 2);
+            o[0] = (uint8_t)(((h[0] >> 11) & 31) * 255 / 31); o[1] = (uint8_t)(((h[0] >> 5) & 63) * 255 / 63); o[2] = (uint8_t)((h[0] & 31) * 255 / 31); break;
+        case PX_B5551: memcpy(h, s, 2);
+            o[0] = (uint8_t)(((h[0] >> 10) & 31) * 255 / 31); o[1] = (uint8_t)(((h[0] >> 5) & 31) * 255 / 31); o[2] = (uint8_t)((h[0] & 31) * 255 / 31); o[3] = (h[0] >> 15) ? 255 : 0; break;
+        case PX_B4444: memcpy(h, s, 2);
+            o[0] = (uint8_t)(((h[0] >> 8) & 15) * 17); o[1] = (uint8_t)(((h[0] >> 4) & 15) * 17); o[2] = (uint8_t)((h[0] & 15) * 17); o[3] = (uint8_t)(((h[0] >> 12) & 15) * 17); break;
+        case PX_R8S: o[0] = o[1] = o[2] = snorm8((float)(int8_t)s[0] / 127.f); break;
+        case PX_RG8S: o[0] = snorm8((float)(int8_t)s[0] / 127.f); o[1] = snorm8((float)(int8_t)s[1] / 127.f); o[2] = 0; break;
+        case PX_RGBA8S: for (int c = 0; c < 4; c++) o[c] = snorm8((float)(int8_t)s[c] / 127.f); break;
+        case PX_R16S: memcpy(h, s, 2); o[0] = o[1] = o[2] = snorm8((float)(int16_t)h[0] / 32767.f); break;
+        case PX_RG16S: memcpy(h, s, 4); o[0] = snorm8((float)(int16_t)h[0] / 32767.f); o[1] = snorm8((float)(int16_t)h[1] / 32767.f); o[2] = 0; break;
+        case PX_RGBA16S: memcpy(h, s, 8); for (int c = 0; c < 4; c++) o[c] = snorm8((float)(int16_t)h[c] / 32767.f); break;
+        case PX_R16F: memcpy(h, s, 2); o[0] = o[1] = o[2] = f2b(srgb_enc(half_to_float(h[0]))); break;
+        case PX_RG16F: memcpy(h, s, 4); o[0] = f2b(srgb_enc(half_to_float(h[0]))); o[1] = f2b(srgb_enc(half_to_float(h[1]))); o[2] = 0; break;
+        case PX_RGBA16F: memcpy(h, s, 8); for (int c = 0; c < 3; c++) o[c] = f2b(srgb_enc(half_to_float(h[c]))); o[3] = f2b(half_to_float(h[3])); break;
+        case PX_R32F: memcpy(f, s, 4); o[0] = o[1] = o[2] = f2b(srgb_enc(f[0])); break;
+        case PX_RG32F: memcpy(f, s, 8); o[0] = f2b(srgb_enc(f[0])); o[1] = f2b(srgb_enc(f[1])); o[2] = 0; break;
+        case PX_RGBA32F: memcpy(f, s, 16); for (int c = 0; c < 3; c++) o[c] = f2b(srgb_enc(f[c])); o[3] = f2b(f[3]); break;
+        case PX_R11G11B10: memcpy(&u, s, 4);
+            o[0] = f2b(srgb_enc(small_float(u & 2047, 6))); o[1] = f2b(srgb_enc(small_float((u >> 11) & 2047, 6)));
+            o[2] = f2b(srgb_enc(small_float((u >> 22) & 1023, 5))); break;
+        default: o[0] = o[1] = o[2] = 0; break;
+    }
+}
+
 /* wrap tightly-packed RGBA8 level 0 into a decoded_t with mip chain. takes ownership of `rgba` */
 static void decoded_from_rgba(decoded_t *d, uint8_t *rgba, int w, int h) {
     int nmip; size_t total = rgba_chain_size(w, h, &nmip);
@@ -736,6 +911,7 @@ static int decode_dds(const uint8_t *file, size_t fsize, decoded_t *d, char *err
             uint32_t nb, rb, nr; TinyDDS_GetImageInfo(id->m_width, id->m_height, f, &nb, &rb, &nr);
             memcpy(p, id->m_mem, nb); p += nb; }
         d->w = w; d->h = h; d->nmip = mips; d->fmt = gpu; d->data = buf; d->size = total; d->owns_data = 1;
+        blk_from_sg(gpu, &d->blk_kind, &d->blk_w, &d->blk_h);
         d->nframes = 1; d->mode = mode; d->has_alpha = (gpu == SG_PIXELFORMAT_BC1_RGBA || gpu == SG_PIXELFORMAT_BC2_RGBA ||
                                                         gpu == SG_PIXELFORMAT_BC3_RGBA || gpu == SG_PIXELFORMAT_BC7_RGBA);
         snprintf(d->format, sizeof d->format, "DDS %s%s%s", fname, mips > 1 ? ", mips " : "", "");
@@ -797,6 +973,77 @@ static int decode_dds(const uint8_t *file, size_t fsize, decoded_t *d, char *err
 done:
     TinyDDS_Destroy(&dds);
     return ok;
+}
+
+/* ---- paged atlas loader ---- */
+typedef struct {
+    int on;
+    uint8_t *file; size_t fsize;
+    page_header_t h; page_fmt_t f;
+    size_t per_layer; size_t mip_off[24];
+    int layer;
+} page_t;
+
+static void page_free(page_t *p) { free(p->file); memset(p, 0, sizeof *p); }
+
+/* validates the dump and takes ownership of `file` on success */
+static int page_open(page_t *p, uint8_t *file, size_t fsize, char *err) {
+    page_header_t h;
+    if (fsize < sizeof h) { set_err(err, "Page atlas: file too small"); return 0; }
+    memcpy(&h, file, sizeof h);
+    if (h.magic != PAGE_MAGIC) { set_err(err, "not a page atlas dump"); return 0; }
+    if (h.pageSize < 1 || h.pageSize > 16384 || h.layers < 1 || h.layers > 8192 || h.mips < 1 || h.mips > 16) {
+        snprintf(err, 256, "Page atlas: bad header (size %u, layers %u, mips %u)", h.pageSize, h.layers, h.mips); return 0;
+    }
+    page_fmt_t f;
+    if (!page_get_fmt(h.format, &f)) { snprintf(err, 256, "Page atlas: unsupported texture format %u", h.format); return 0; }
+    page_t np; memset(&np, 0, sizeof np);
+    size_t off = 0;
+    for (uint32_t m = 0; m < h.mips; m++) {
+        int sz = (int)(h.pageSize >> m); if (sz < 1) sz = 1;
+        np.mip_off[m] = off; off += page_level_bytes(&f, sz, sz);
+    }
+    np.per_layer = off;
+    size_t need = sizeof h + off * h.layers;
+    if (fsize < need) { snprintf(err, 256, "Page atlas: truncated (%zu of %zu bytes)", fsize, need); return 0; }
+    np.on = 1; np.file = file; np.fsize = fsize; np.h = h; np.f = f; np.layer = 0;
+    *p = np;
+    return 1;
+}
+
+static int decode_page_layer(const page_t *p, int layer, decoded_t *d, char *err) {
+    memset(d, 0, sizeof *d);
+    const page_fmt_t *f = &p->f;
+    const uint8_t *src = p->file + sizeof(page_header_t) + p->per_layer * (size_t)layer;
+    int w = (int)p->h.pageSize, nmip = (int)p->h.mips, cpu = 0;
+    d->w = d->h = w; d->nframes = 1; d->nmip = nmip;
+    if (f->kind && f->gpu != SG_PIXELFORMAT_NONE && sg_query_pixelformat(f->gpu).sample) {
+        d->data = (uint8_t *)malloc(p->per_layer);
+        if (!d->data) { set_err(err, "out of memory"); return 0; }
+        memcpy(d->data, src, p->per_layer);
+        d->size = p->per_layer; d->owns_data = 1; d->fmt = f->gpu; d->mode = f->mode;
+        d->blk_kind = f->kind; d->blk_w = f->bw; d->blk_h = f->bh;
+        d->has_alpha = (f->kind == BK_BC1 || f->kind == BK_BC2 || f->kind == BK_BC3 || f->kind == BK_BC7 || f->kind == BK_ASTC);
+    } else {
+        cpu = 1;
+        size_t total = 0;
+        for (int m = 0; m < nmip; m++) { int sz = w >> m; if (sz < 1) sz = 1; total += (size_t)sz * sz * 4; }
+        uint8_t *buf = (uint8_t *)malloc(total);
+        if (!buf) { set_err(err, "out of memory"); return 0; }
+        uint8_t *dst = buf;
+        for (int m = 0; m < nmip; m++) {
+            int sz = w >> m; if (sz < 1) sz = 1;
+            const uint8_t *ms = src + p->mip_off[m];
+            if (f->kind) blk_decode_level(f->kind, f->bw, f->bh, ms, sz, sz, dst);
+            else for (size_t i = 0; i < (size_t)sz * sz; i++) page_px(f->px, ms + i * (size_t)f->bpp, dst + i * 4);
+            dst += (size_t)sz * sz * 4;
+        }
+        d->data = buf; d->rgba = buf; d->size = total; d->owns_data = 1; d->fmt = SG_PIXELFORMAT_RGBA8; d->mode = 0.f;
+        d->has_alpha = scan_alpha(buf, (size_t)w * w);
+    }
+    snprintf(d->format, sizeof d->format, "Page atlas %dx%d, layer %d/%u, %s, %d mips%s",
+             w, w, layer + 1, p->h.layers, f->name, nmip, cpu && f->kind ? " (CPU decoded)" : "");
+    return 1;
 }
 
 static int decode_file(const char *path, decoded_t *d, size_t *fsize_out, char *err) {
@@ -872,7 +1119,7 @@ static void image_destroy(image_t *im) {
     if (!im->img) return;
     for (int i = 0; i < im->nframes; i++) { sg_destroy_view(im->view[i]); sg_destroy_image(im->img[i]); }
     if (im->mip_view) for (int i = 0; i < im->nmip; i++) sg_destroy_view(im->mip_view[i]);
-    free(im->img); free(im->view); free(im->mip_view); free(im->delay_ms); free(im->pixels);
+    free(im->img); free(im->view); free(im->mip_view); free(im->delay_ms); free(im->pixels); free(im->blk_data);
     memset(im, 0, sizeof *im);
 }
 
@@ -922,6 +1169,11 @@ static int image_upload(decoded_t *d, image_t *im, size_t fsize, char *err) {
         image_destroy(im);
         return 0;
     }
+    if (d->blk_kind && drop == 0 && d->nframes == 1) {
+        size_t n = blk_level_size(d->blk_kind, d->blk_w, d->blk_h, d->w, d->h);
+        im->blk_data = (uint8_t *)malloc(n);
+        if (im->blk_data) { memcpy(im->blk_data, d->data, n); im->blk_kind = d->blk_kind; im->blk_w = d->blk_w; im->blk_h = d->blk_h; }
+    }
     if (d->fmt == SG_PIXELFORMAT_RGBA8 && d->rgba && drop == 0) {
         im->pixels = (uint8_t *)malloc((size_t)d->w * d->h * 4);
         memcpy(im->pixels, d->rgba, (size_t)d->w * d->h * 4);
@@ -935,6 +1187,196 @@ static void decoded_free(decoded_t *d) {
 }
 
 /* ------------------------------------------------------------------------------------------------
+ * Folder thumbnails: decoded on a worker thread (nearest to the view first), uploaded on the main thread
+ * ---------------------------------------------------------------------------------------------- */
+
+#define THUMB_PX 128
+#define THUMB_RANGE 300
+
+typedef struct { int state; int w, h; uint8_t *px; sg_image img; sg_view view; } thumb_t;   /* 0 todo 1 working 2 decoded 3 failed 4 on GPU */
+typedef struct thumbset { int n; char **paths; thumb_t *t; volatile LONG ref; struct thumbset *next; char *dir; } thumbset_t;
+
+static thumbset_t *g_ts, *g_ts_old;
+static CRITICAL_SECTION g_ts_cs;
+static HANDLE g_ts_event, g_ts_thread;
+static volatile LONG g_ts_focus, g_ts_quit;
+
+static int sniff_magic32(const char *path, uint32_t *out) {
+    wchar_t *w = utf8_to_wide(path);
+    FILE *f = _wfopen(w, L"rb");
+    free(w);
+    if (!f) return 0;
+    size_t n = fread(out, 1, 4, f);
+    fclose(f);
+    return n == 4;
+}
+
+/* resizes an RGBA8 image to fit THUMB_PX; takes no ownership of lv */
+static uint8_t *thumb_fit(const uint8_t *lv, int lw, int lh, int *ow, int *oh) {
+    float sc = (float)THUMB_PX / (float)(lw > lh ? lw : lh);
+    if (sc > 1.f) sc = 1.f;
+    int nw = (int)(lw * sc + 0.5f), nh = (int)(lh * sc + 0.5f);
+    if (nw < 1) nw = 1;
+    if (nh < 1) nh = 1;
+    uint8_t *out = (uint8_t *)malloc((size_t)nw * nh * 4);
+    if (!out) return NULL;
+    if (nw == lw && nh == lh) memcpy(out, lv, (size_t)nw * nh * 4);
+    else stbir_resize_uint8(lv, lw, lh, 0, out, nw, nh, 0, 4);
+    *ow = nw; *oh = nh;
+    return out;
+}
+
+/* atlas dump: read only one small mip of layer 0 instead of the whole file */
+static uint8_t *thumb_decode_page(const char *path, int *ow, int *oh) {
+    wchar_t *wp = utf8_to_wide(path);
+    FILE *f = _wfopen(wp, L"rb");
+    free(wp);
+    if (!f) return NULL;
+    page_header_t h; page_fmt_t pf;
+    uint8_t *out = NULL;
+    if (fread(&h, sizeof h, 1, f) == 1 && h.magic == PAGE_MAGIC && h.mips >= 1 && h.mips <= 16 && h.pageSize >= 1 && h.pageSize <= 16384 && page_get_fmt(h.format, &pf)) {
+        size_t off[24]; size_t acc = 0;
+        for (uint32_t m = 0; m < h.mips; m++) { int sz = (int)(h.pageSize >> m); if (sz < 1) sz = 1; off[m] = acc; acc += page_level_bytes(&pf, sz, sz); }
+        int m = 0, sz = (int)h.pageSize;
+        while (m < (int)h.mips - 1 && sz / 2 >= THUMB_PX) { m++; sz /= 2; }
+        size_t bytes = page_level_bytes(&pf, sz, sz);
+        uint8_t *raw = (uint8_t *)malloc(bytes), *rgba = (uint8_t *)malloc((size_t)sz * sz * 4);
+        if (raw && rgba && _fseeki64(f, (long long)(sizeof h + off[m]), SEEK_SET) == 0 && fread(raw, 1, bytes, f) == bytes) {
+            if (pf.kind) blk_decode_level(pf.kind, pf.bw, pf.bh, raw, sz, sz, rgba);
+            else for (size_t i = 0; i < (size_t)sz * sz; i++) page_px(pf.px, raw + i * (size_t)pf.bpp, rgba + i * 4);
+            for (size_t i = 0; i < (size_t)sz * sz; i++) rgba[i * 4 + 3] = 255;     /* atlas alpha is usually data, not transparency */
+            out = thumb_fit(rgba, sz, sz, ow, oh);
+        }
+        free(raw); free(rgba);
+    }
+    fclose(f);
+    return out;
+}
+
+static uint8_t *thumb_decode(const char *path, int *ow, int *oh) {
+    uint32_t magic = 0;
+    if (sniff_magic32(path, &magic) && magic == PAGE_MAGIC) return thumb_decode_page(path, ow, oh);
+    decoded_t d; size_t fs = 0; char err[256] = {0};
+    if (!decode_file(path, &d, &fs, err)) return NULL;
+    const uint8_t *lv = NULL; uint8_t *tmp = NULL; int lw = d.w, lh = d.h;
+    if (d.nframes > 1) {
+        lv = d.frames;
+    } else if (d.fmt == SG_PIXELFORMAT_RGBA8 && d.data) {
+        size_t off = 0;
+        for (int m = 0; m < d.nmip - 1 && (lw > lh ? lw : lh) / 2 >= THUMB_PX; m++) {
+            off += (size_t)lw * lh * 4; lw = lw > 1 ? lw >> 1 : 1; lh = lh > 1 ? lh >> 1 : 1;
+        }
+        lv = d.data + off;
+    } else if (d.blk_kind && d.data) {
+        size_t off = 0;
+        for (int m = 0; m < d.nmip - 1 && (lw > lh ? lw : lh) / 2 >= THUMB_PX; m++) {
+            off += blk_level_size(d.blk_kind, d.blk_w, d.blk_h, lw, lh); lw = lw > 1 ? lw >> 1 : 1; lh = lh > 1 ? lh >> 1 : 1;
+        }
+        tmp = (uint8_t *)malloc((size_t)lw * lh * 4);
+        if (tmp) { blk_decode_level(d.blk_kind, d.blk_w, d.blk_h, d.data + off, lw, lh, tmp); lv = tmp; }
+    }
+    uint8_t *out = (lv && lw > 0 && lh > 0) ? thumb_fit(lv, lw, lh, ow, oh) : NULL;
+    free(tmp);
+    decoded_free(&d);
+    return out;
+}
+
+static DWORD WINAPI thumb_worker(LPVOID arg) {
+    (void)arg;
+    while (!g_ts_quit) {
+        thumbset_t *s; int idx = -1; char *path = NULL;
+        EnterCriticalSection(&g_ts_cs);
+        s = g_ts;
+        if (s) {
+            int f = (int)g_ts_focus;
+            for (int dd = 0; dd <= THUMB_RANGE && idx < 0; dd++) {
+                int a = f + dd, b = f - dd;
+                if (a >= 0 && a < s->n && s->t[a].state == 0) idx = a;
+                else if (dd > 0 && b >= 0 && b < s->n && s->t[b].state == 0) idx = b;
+            }
+            if (idx >= 0) { s->t[idx].state = 1; InterlockedIncrement(&s->ref); path = s->paths[idx]; }
+        }
+        LeaveCriticalSection(&g_ts_cs);
+        if (idx < 0) { WaitForSingleObject(g_ts_event, 300); continue; }
+        int w = 0, h = 0;
+        uint8_t *px = thumb_decode(path, &w, &h);
+        EnterCriticalSection(&g_ts_cs);
+        s->t[idx].px = px; s->t[idx].w = w; s->t[idx].h = h; s->t[idx].state = px ? 2 : 3;
+        InterlockedDecrement(&s->ref);
+        LeaveCriticalSection(&g_ts_cs);
+    }
+    return 0;
+}
+
+static void thumbset_free(thumbset_t *s) {
+    for (int i = 0; i < s->n; i++) {
+        if (s->t[i].state == 4) { sg_destroy_view(s->t[i].view); sg_destroy_image(s->t[i].img); }
+        free(s->t[i].px); free(s->paths[i]);
+    }
+    free(s->t); free(s->paths); free(s->dir); free(s);
+}
+
+static void thumbs_reset(char **files, int n, const char *dir) {
+    if (!g_ts_thread) {
+        InitializeCriticalSection(&g_ts_cs);
+        g_ts_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+        g_ts_thread = CreateThread(NULL, 0, thumb_worker, NULL, 0, NULL);
+        SetThreadPriority(g_ts_thread, THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    if (g_ts && g_ts->n == n && strcmp(g_ts->dir, dir) == 0) return;      /* same folder, keep what is decoded */
+    thumbset_t *s = (thumbset_t *)calloc(1, sizeof *s);
+    s->n = n; s->dir = _strdup(dir);
+    s->paths = (char **)calloc((size_t)(n ? n : 1), sizeof(char *));
+    s->t = (thumb_t *)calloc((size_t)(n ? n : 1), sizeof(thumb_t));
+    for (int i = 0; i < n; i++) {
+        size_t len = strlen(dir) + strlen(files[i]) + 1;
+        s->paths[i] = (char *)malloc(len);
+        snprintf(s->paths[i], len, "%s%s", dir, files[i]);
+    }
+    EnterCriticalSection(&g_ts_cs);
+    if (g_ts) { g_ts->next = g_ts_old; g_ts_old = g_ts; }
+    g_ts = s;
+    LeaveCriticalSection(&g_ts_cs);
+    SetEvent(g_ts_event);
+}
+
+static void thumbs_focus(int idx) {
+    if ((int)g_ts_focus != idx) { g_ts_focus = idx; if (g_ts_event) SetEvent(g_ts_event); }
+}
+
+/* main thread, once per frame: free replaced sets, upload freshly decoded thumbnails */
+static void thumbs_pump(void) {
+    if (!g_ts_thread) return;
+    EnterCriticalSection(&g_ts_cs);
+    thumbset_t **pp = &g_ts_old;
+    while (*pp) {
+        thumbset_t *o = *pp;
+        if (o->ref == 0) { *pp = o->next; thumbset_free(o); } else pp = &o->next;
+    }
+    thumbset_t *s = g_ts;
+    if (s) {
+        int f = (int)g_ts_focus, made = 0;
+        int lo = f - THUMB_RANGE < 0 ? 0 : f - THUMB_RANGE, hi = f + THUMB_RANGE >= s->n ? s->n - 1 : f + THUMB_RANGE;
+        for (int i = lo; i <= hi && made < 4; i++) {
+            thumb_t *t = &s->t[i];
+            if (t->state != 2) continue;
+            t->img = sg_make_image(&(sg_image_desc){ .width = t->w, .height = t->h, .pixel_format = SG_PIXELFORMAT_RGBA8,
+                                   .data = { .ptr = t->px, .size = (size_t)t->w * t->h * 4 } });
+            t->view = sg_make_view(&(sg_view_desc){ .texture = { .image = t->img } });
+            free(t->px); t->px = NULL; t->state = 4; made++;
+        }
+    }
+    LeaveCriticalSection(&g_ts_cs);
+}
+
+static int thumb_state(int i) { return (g_ts && i >= 0 && i < g_ts->n) ? g_ts->t[i].state : 0; }
+static int thumb_get(int i, sg_view *v, int *w, int *h) {
+    if (!g_ts || i < 0 || i >= g_ts->n || g_ts->t[i].state != 4) return 0;
+    *v = g_ts->t[i].view; *w = g_ts->t[i].w; *h = g_ts->t[i].h;
+    return 1;
+}
+
+/* ------------------------------------------------------------------------------------------------
  * Viewer state
  * ---------------------------------------------------------------------------------------------- */
 
@@ -942,7 +1384,7 @@ typedef enum { FILTER_AUTO = 0, FILTER_LINEAR, FILTER_NEAREST } filter_mode;
 typedef enum { BG_CHECKER = 0, BG_DARK, BG_LIGHT, BG_BLACK, BG_COUNT } bg_mode;
 
 typedef enum {
-    ACT_NONE = 0, ACT_PREV, ACT_NEXT, ACT_FIT, ACT_100, ACT_ZOOM_IN, ACT_ZOOM_OUT, ACT_INFO, ACT_BG, ACT_FILTER, ACT_MIP, ACT_COMP,
+    ACT_NONE = 0, ACT_PREV, ACT_NEXT, ACT_FIT, ACT_100, ACT_ZOOM_IN, ACT_ZOOM_OUT, ACT_INFO, ACT_BG, ACT_FILTER, ACT_MIP, ACT_COMP, ACT_HELP, ACT_STRIP,
 } action_t;
 
 static const struct { const char *id; const char *label; action_t act; } BUTTONS[] = {
@@ -950,6 +1392,7 @@ static const struct { const char *id; const char *label; action_t act; } BUTTONS
     { "btn_fit", "Fit", ACT_FIT }, { "btn_100", "1:1", ACT_100 },
     { "btn_zout", "-", ACT_ZOOM_OUT }, { "btn_zin", "+", ACT_ZOOM_IN },
     { "btn_bg", "BG", ACT_BG }, { "btn_filter", "Filter", ACT_FILTER }, { "btn_info", "Info", ACT_INFO }, { "btn_comp", "Compress", ACT_COMP },
+    { "btn_strip", "Strip", ACT_STRIP }, { "btn_help", "?", ACT_HELP },
 };
 #define N_BUTTONS ((int)(sizeof BUTTONS / sizeof BUTTONS[0]))
 
@@ -971,9 +1414,18 @@ typedef struct {
     Clay_BoundingBox viewer;             /* from last layout */
     Clay_Context *clay;
     float status_flash;
+
+    page_t page;                         /* paged atlas dump, page.on when the current file is one */
+    int show_help, show_strip;
+    float strip_scroll; int strip_follow; int hover_idx; Clay_BoundingBox strip_box;
+    char toast[160]; float toast_t; uint8_t toast_col[4]; int toast_swatch;
 } app_t;
 
 static app_t A;
+
+static int in_viewer_rect(float x, float y) {
+    return x >= A.viewer.x && y >= A.viewer.y && x < A.viewer.x + A.viewer.width && y < A.viewer.y + A.viewer.height;
+}
 
 static void free_file_list(void) {
     for (int i = 0; i < A.nfiles; i++) free(A.files[i]);
@@ -1011,6 +1463,9 @@ static void scan_directory(const char *path) {
     }
     if (A.nfiles > 1) qsort(A.files, (size_t)A.nfiles, sizeof(char *), cmp_names);
     for (int i = 0; i < A.nfiles; i++) if (_stricmp(A.files[i], base) == 0) { A.cur = i; break; }
+    thumbs_reset(A.files, A.nfiles, A.dir);
+    thumbs_focus(A.cur);
+    A.strip_follow = 1;
 }
 
 static void update_title(void) {
@@ -1020,24 +1475,61 @@ static void update_title(void) {
     sapp_set_window_title(t);
 }
 
+static void toast(const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(A.toast, sizeof A.toast, fmt, ap);
+    va_end(ap);
+    A.toast_t = 2.2f; A.toast_swatch = 0;
+}
+
 static void load_path(const char *path) {
     decoded_t d; size_t fsize = 0; char err[256] = {0};
     image_t im; memset(&im, 0, sizeof im);
-    if (decode_file(path, &d, &fsize, err)) {
-        int ok = image_upload(&d, &im, fsize, err);
-        decoded_free(&d);
-        if (ok) {
-            image_destroy(&A.img);
-            A.img = im; A.loaded = 1; A.error[0] = 0;
-            snprintf(A.path, sizeof A.path, "%s", path);
-            A.frame = 0; A.frame_t = 0.f; A.playing = 1; A.mip_view = -1;
-            view_reset();
-            update_title();
-            return;
+    page_t np; memset(&np, 0, sizeof np);
+    int ok = 0;
+    uint32_t magic = 0;
+    if (sniff_magic32(path, &magic) && magic == PAGE_MAGIC) {
+        size_t n = 0; uint8_t *file = read_file(path, &n);
+        if (!file) set_err(err, "cannot read file");
+        else if (!page_open(&np, file, n, err)) free(file);
+        else {
+            if (decode_page_layer(&np, 0, &d, err)) { ok = image_upload(&d, &im, n, err); decoded_free(&d); }
+            if (!ok) page_free(&np);
         }
+    } else if (decode_file(path, &d, &fsize, err)) {
+        ok = image_upload(&d, &im, fsize, err);
+        decoded_free(&d);
+    }
+    if (ok) {
+        image_destroy(&A.img);
+        page_free(&A.page);
+        if (np.on) A.page = np;
+        A.img = im; A.loaded = 1; A.error[0] = 0;
+        snprintf(A.path, sizeof A.path, "%s", path);
+        A.frame = 0; A.frame_t = 0.f; A.playing = 1; A.mip_view = -1; A.chan = 0;
+        A.strip_follow = 1;
+        view_reset();
+        update_title();
+        return;
     }
     snprintf(A.error, sizeof A.error, "%s: %s", path_basename(path), err);
     fprintf(stderr, "load failed: %s (%s)\n", path, err);
+}
+
+/* switches the shown layer of a paged atlas, keeping zoom and pan */
+static void page_set_layer(int l) {
+    if (!A.page.on) return;
+    int n = (int)A.page.h.layers;
+    if (l < 0) l = 0;
+    if (l >= n) l = n - 1;
+    if (l == A.page.layer) return;
+    decoded_t d; image_t im; char err[256] = {0};
+    if (decode_page_layer(&A.page, l, &d, err)) {
+        int ok = image_upload(&d, &im, A.page.fsize, err);
+        decoded_free(&d);
+        if (ok) { image_destroy(&A.img); A.img = im; A.page.layer = l; A.error[0] = 0; return; }
+    }
+    snprintf(A.error, sizeof A.error, "page %d: %s", l + 1, err);
 }
 
 static void open_path(const char *path) {
@@ -1070,6 +1562,8 @@ static void jump_file(int idx) {
     free(p);
 }
 
+static int in_viewer_rect(float x, float y);
+
 /* current displayed image size in px (at 100%) */
 static void disp_size(float *w, float *h) {
     int m = A.mip_view;
@@ -1085,6 +1579,43 @@ static float fit_zoom(void) {
     if (iw <= 0 || ih <= 0) return 1.f;
     float vw = maxf(A.viewer.width - 16.f, 16.f), vh = maxf(A.viewer.height - 16.f, 16.f);
     return minf(vw / iw, vh / ih);
+}
+
+/* screen position -> level 0 pixel under the cursor; 0 when outside the image */
+static int view_pixel_at(float mx, float my, int *ox, int *oy) {
+    if (!A.loaded || !in_viewer_rect(mx, my)) return 0;
+    float iw, ih; disp_size(&iw, &ih);
+    float z = A.fit ? fit_zoom() : A.zoom;
+    float cx = A.viewer.x + A.viewer.width * 0.5f + (A.fit ? 0 : A.pan_x), cy = A.viewer.y + A.viewer.height * 0.5f + (A.fit ? 0 : A.pan_y);
+    int px = (int)floorf((mx - cx) / z + iw * 0.5f), py = (int)floorf((my - cy) / z + ih * 0.5f);
+    if (px < 0 || py < 0 || px >= (int)iw || py >= (int)ih) return 0;
+    int sh = A.mip_view > 0 ? A.mip_view : 0;
+    px <<= sh; py <<= sh;
+    if (px >= A.img.w) px = A.img.w - 1;
+    if (py >= A.img.h) py = A.img.h - 1;
+    *ox = px; *oy = py;
+    return 1;
+}
+
+/* RGBA8 value of a level 0 pixel: from the RGBA8 copy, or decoded from the kept compressed block */
+static int pick_pixel(int x, int y, uint8_t out[4]) {
+    if (!A.loaded || x < 0 || y < 0 || x >= A.img.w || y >= A.img.h) return 0;
+    if (A.img.pixels) { memcpy(out, A.img.pixels + ((size_t)y * A.img.w + x) * 4, 4); return 1; }
+    if (A.img.blk_data) return blk_pixel(A.img.blk_kind, A.img.blk_w, A.img.blk_h, A.img.blk_data, A.img.w, A.img.h, x, y, out);
+    return 0;
+}
+
+static void copy_pixel_color(int decimal) {
+    int px, py; uint8_t c[4];
+    if (!view_pixel_at(A.mouse_x, A.mouse_y, &px, &py)) return;
+    if (!pick_pixel(px, py, c)) { toast("Pixel color is not available for this image"); return; }
+    char t[64];
+    if (decimal) snprintf(t, sizeof t, "%d, %d, %d, %d", c[0], c[1], c[2], c[3]);
+    else if (c[3] == 255) snprintf(t, sizeof t, "#%02X%02X%02X", c[0], c[1], c[2]);
+    else snprintf(t, sizeof t, "#%02X%02X%02X%02X", c[0], c[1], c[2], c[3]);
+    sapp_set_clipboard_string(t);
+    toast("Copied %s   (%d, %d)", t, px, py);
+    memcpy(A.toast_col, c, 4); A.toast_swatch = 1;
 }
 
 static void zoom_at(float factor, float ax, float ay) {
@@ -1113,6 +1644,8 @@ static void do_action(action_t a) {
         case ACT_FILTER: A.filter = (filter_mode)((A.filter + 1) % 3); break;
         case ACT_MIP: break;
         case ACT_COMP: comp_toggle(); break;
+        case ACT_HELP: A.show_help = !A.show_help; break;
+        case ACT_STRIP: A.show_strip = !A.show_strip; break;
         default: break;
     }
 }
@@ -1406,6 +1939,160 @@ static void build_chan_strip(void) {
 
 static const char *filter_name(void) { return A.filter == FILTER_AUTO ? "auto" : (A.filter == FILTER_LINEAR ? "linear" : "nearest"); }
 
+/* ---- page selector, controls help, toast, filmstrip ---- */
+static void build_page_panel(void) {
+    int n = (int)A.page.h.layers;
+    CLAY(CLAY_ID("page_panel"), {
+        .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .padding = CLAY_PADDING_ALL(8), .childGap = 6, .childAlignment = { .x = CLAY_ALIGN_X_CENTER } },
+        .backgroundColor = COL_PANEL, .cornerRadius = CLAY_CORNER_RADIUS(8),
+        .floating = { .attachTo = CLAY_ATTACH_TO_PARENT, .offset = { 0, 12 }, .zIndex = 12,
+                      .attachPoints = { .element = CLAY_ATTACH_POINT_CENTER_TOP, .parent = CLAY_ATTACH_POINT_CENTER_TOP } },
+    }) {
+        CLAY(CLAY_ID("page_row"), { .layout = { .childGap = 8, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } } }) {
+            small_button(CLAY_ID("page_prev"), "<", 0);
+            CLAY_TEXT(frame_str("Page %d / %d", A.page.layer + 1, n), CLAY_TEXT_CONFIG({ .textColor = COL_TEXT, .fontSize = 14 }));
+            small_button(CLAY_ID("page_next"), ">", 0);
+        }
+        if (n <= 24) {
+            CLAY(CLAY_ID("page_nums"), { .layout = { .childGap = 3 } }) {
+                for (int i = 0; i < n; i++) small_button(CLAY_IDI("page_n", i), frame_str("%d", i + 1).chars, i == A.page.layer);
+            }
+        }
+    }
+}
+
+static int g_help_n;
+static void help_row(const char *key, const char *what) {
+    CLAY(CLAY_IDI("help_row", g_help_n), { .layout = { .sizing = { CLAY_SIZING_GROW(0) }, .childGap = 10 } }) {
+        CLAY(CLAY_IDI("help_key", g_help_n), { .layout = { .sizing = { .width = CLAY_SIZING_FIXED(120) } } })
+            CLAY_TEXT(cs(key), CLAY_TEXT_CONFIG({ .textColor = COL_TEXT, .fontSize = 13, .wrapMode = CLAY_TEXT_WRAP_NONE }));
+        CLAY_TEXT(cs(what), CLAY_TEXT_CONFIG({ .textColor = COL_DIM, .fontSize = 13, .wrapMode = CLAY_TEXT_WRAP_NONE }));
+    }
+    g_help_n++;
+}
+static void help_head(const char *t) {
+    CLAY_TEXT(cs(t), CLAY_TEXT_CONFIG({ .textColor = (Clay_Color){ 130, 160, 255, 255 }, .fontSize = 14 }));
+}
+
+static void build_help(void) {
+    g_help_n = 0;
+    CLAY(CLAY_ID("help"), {
+        .layout = { .sizing = { .width = CLAY_SIZING_FIXED(760) }, .padding = CLAY_PADDING_ALL(16), .childGap = 28 },
+        .backgroundColor = (Clay_Color){ 14, 14, 18, 240 }, .cornerRadius = CLAY_CORNER_RADIUS(10),
+        .floating = { .attachTo = CLAY_ATTACH_TO_PARENT, .zIndex = 40,
+                      .attachPoints = { .element = CLAY_ATTACH_POINT_CENTER_CENTER, .parent = CLAY_ATTACH_POINT_CENTER_CENTER } },
+    }) {
+        CLAY(CLAY_ID("help_l"), { .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0) }, .childGap = 4 } }) {
+            help_head("Browse");
+            help_row("Left / Right", "previous / next image");
+            help_row("PgUp / PgDn", "previous / next image");
+            help_row("Home / End", "first / last image");
+            help_row("O", "open file dialog");
+            help_row("Drop a file", "open it (folder is scanned)");
+            help_row("Click thumbnail", "jump to image");
+            help_row("S", "show / hide filmstrip");
+            help_head("View");
+            help_row("Wheel", "zoom at cursor");
+            help_row("Drag", "pan");
+            help_row("Double click", "toggle fit / 100%");
+            help_row("F or 0", "fit to window");
+            help_row("1 / 2", "100% / 200%");
+            help_row("+ / -", "zoom in / out");
+            help_row("N", "filter auto / linear / nearest");
+            help_row("T", "background checker / dark / light / black");
+            help_row("F11", "fullscreen");
+        }
+        CLAY(CLAY_ID("help_r"), { .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .sizing = { CLAY_SIZING_GROW(0) }, .childGap = 4 } }) {
+            help_head("Channels and mips");
+            help_row("R  G  B  A", "show one channel (again = RGB)");
+            help_row("[  ]", "previous / next mip level");
+            help_row("Ctrl + wheel", "change mip level");
+            help_head("Inspect");
+            help_row("Right click", "copy pixel color as #RRGGBB");
+            help_row("Ctrl + right click", "copy pixel color as r, g, b, a");
+            help_row("I", "image info panel");
+            help_row("Space", "play / pause animated GIF");
+            help_head("Paged atlas");
+            help_row(", and .", "previous / next page (layer)");
+            help_row("Up / Down", "previous / next page (layer)");
+            help_head("Tools");
+            help_row("C", "compress to Basis (.ktx2) panel");
+            help_row("H or F1 or ?", "this help");
+            help_row("Esc", "close help / leave fullscreen / quit");
+        }
+    }
+}
+
+static void build_toast(void) {
+    CLAY(CLAY_ID("toast"), {
+        .layout = { .padding = { 12, 12, 8, 8 }, .childGap = 10, .childAlignment = { .y = CLAY_ALIGN_Y_CENTER } },
+        .backgroundColor = COL_PANEL, .cornerRadius = CLAY_CORNER_RADIUS(8),
+        .floating = { .attachTo = CLAY_ATTACH_TO_PARENT, .offset = { 0, -70 }, .zIndex = 30,
+                      .attachPoints = { .element = CLAY_ATTACH_POINT_CENTER_BOTTOM, .parent = CLAY_ATTACH_POINT_CENTER_BOTTOM },
+                      .pointerCaptureMode = CLAY_POINTER_CAPTURE_MODE_PASSTHROUGH },
+    }) {
+        if (A.toast_swatch)
+            CLAY(CLAY_ID("toast_sw"), { .layout = { .sizing = { CLAY_SIZING_FIXED(22), CLAY_SIZING_FIXED(22) } },
+                                        .backgroundColor = (Clay_Color){ A.toast_col[0], A.toast_col[1], A.toast_col[2], 255 },
+                                        .cornerRadius = CLAY_CORNER_RADIUS(4),
+                                        .border = { .color = { 255, 255, 255, 120 }, .width = { 1, 1, 1, 1 } } }) {}
+        CLAY_TEXT(frame_str("%s", A.toast), CLAY_TEXT_CONFIG({ .textColor = COL_TEXT, .fontSize = 14, .wrapMode = CLAY_TEXT_WRAP_NONE }));
+    }
+}
+
+#define STRIP_H 92
+#define STRIP_CELL 74
+#define STRIP_PITCH 80
+
+static void build_strip(float lw) {
+    float total = (float)A.nfiles * STRIP_PITCH, maxs = total > lw ? total - lw : 0.f;
+    if (A.strip_scroll > maxs) A.strip_scroll = maxs;
+    if (A.strip_scroll < 0.f) A.strip_scroll = 0.f;
+    int i0 = (int)floorf(A.strip_scroll / STRIP_PITCH);
+    float sub = A.strip_scroll - (float)i0 * STRIP_PITCH;
+    int count = (int)ceilf(lw / STRIP_PITCH) + 2;
+    A.hover_idx = -1;
+    CLAY(CLAY_ID("strip"), {
+        .layout = { .sizing = { CLAY_SIZING_GROW(0), CLAY_SIZING_FIXED(STRIP_H) }, .padding = { 0, 0, 9, 9 } },
+        .backgroundColor = COL_BAR,
+        .clip = { .horizontal = true, .childOffset = { -sub, 0 } },
+    }) {
+        for (int k = 0; k < count; k++) {
+            int i = i0 + k;
+            if (i >= A.nfiles) break;
+            int st = thumb_state(i);
+            CLAY(CLAY_IDI("thumb", i), {
+                .layout = { .sizing = { CLAY_SIZING_FIXED(STRIP_PITCH), CLAY_SIZING_GROW(0) },
+                            .childAlignment = { CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER } },
+            }) {
+                int hov = Clay_Hovered();
+                if (hov) A.hover_idx = i;
+                CLAY(CLAY_IDI("thumb_box", i), {
+                    .layout = { .sizing = { CLAY_SIZING_FIXED(STRIP_CELL), CLAY_SIZING_FIXED(STRIP_CELL) },
+                                .childAlignment = { CLAY_ALIGN_X_CENTER, CLAY_ALIGN_Y_CENTER } },
+                    .backgroundColor = i == A.cur ? COL_BTN_H : (hov ? (Clay_Color){ 62, 62, 74, 255 } : (Clay_Color){ 44, 44, 52, 255 }),
+                    .cornerRadius = CLAY_CORNER_RADIUS(6),
+                }) {
+                    sg_view v; int tw, th;
+                    if (thumb_get(i, &v, &tw, &th)) {
+                        float sc = minf((float)(STRIP_CELL - 8) / (float)tw, (float)(STRIP_CELL - 8) / (float)th);
+                        CLAY(CLAY_IDI("thumb_img", i), {
+                            .layout = { .sizing = { CLAY_SIZING_FIXED(floorf(tw * sc + 0.5f)), CLAY_SIZING_FIXED(floorf(th * sc + 0.5f)) } },
+                            .custom = { .customData = (void *)(intptr_t)(i + 2) },
+                        }) {}
+                    } else if (st == 3) {
+                        const char *n = path_basename(A.files[i]);
+                        const char *dot = strrchr(n, '.');
+                        CLAY_TEXT(frame_str("%s", dot ? dot + 1 : "?"), CLAY_TEXT_CONFIG({ .textColor = COL_DIM, .fontSize = 12, .wrapMode = CLAY_TEXT_WRAP_NONE }));
+                    } else {
+                        CLAY_TEXT(CLAY_STRING("..."), CLAY_TEXT_CONFIG({ .textColor = COL_DIM, .fontSize = 12 }));
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void build_ui(float lw, float lh, float dt) {
     (void)dt;
     CLAY(CLAY_ID("root"), {
@@ -1438,6 +2125,9 @@ static void build_ui(float lw, float lh, float dt) {
                 CLAY_TEXT(CLAY_STRING("Drop an image here, or run: pitchuragi <file>"), CLAY_TEXT_CONFIG({ .textColor = COL_DIM, .fontSize = 18 }));
             if (A.loaded) build_chan_strip();
             if (C.open) build_comp_panel();
+            if (A.page.on && A.loaded) build_page_panel();
+            if (A.toast_t > 0.f) build_toast();
+            if (A.show_help) build_help();
             if (A.show_info && A.loaded) {
                 CLAY(CLAY_ID("info"), {
                     .layout = { .layoutDirection = CLAY_TOP_TO_BOTTOM, .padding = CLAY_PADDING_ALL(12), .childGap = 4 },
@@ -1455,6 +2145,8 @@ static void build_ui(float lw, float lh, float dt) {
                     if (A.img.nmip > 1 || A.img.base_mip)
                         CLAY_TEXT(frame_str("mip: %s  ( [ ] to change, %d levels )", A.mip_view < 0 ? "all" : frame_str("%d", A.mip_view).chars, A.img.nmip + A.img.base_mip),
                                   CLAY_TEXT_CONFIG({ .textColor = COL_DIM, .fontSize = 13 }));
+                    if (A.page.on)
+                        CLAY_TEXT(frame_str("page %d / %d  ( , . or Up/Down to change )", A.page.layer + 1, (int)A.page.h.layers), CLAY_TEXT_CONFIG({ .textColor = COL_DIM, .fontSize = 13 }));
                     if (A.img.nframes > 1)
                         CLAY_TEXT(frame_str("frame %d / %d  (space: %s)", A.frame + 1, A.img.nframes, A.playing ? "pause" : "play"), CLAY_TEXT_CONFIG({ .textColor = COL_DIM, .fontSize = 13 }));
                 }
@@ -1474,25 +2166,32 @@ static void build_ui(float lw, float lh, float dt) {
                 CLAY_TEXT(frame_str("%s", A.img.format), CLAY_TEXT_CONFIG({ .textColor = COL_DIM, .fontSize = 13, .wrapMode = CLAY_TEXT_WRAP_NONE }));
                 if (A.nfiles > 1)
                     CLAY_TEXT(frame_str("%d / %d", A.cur + 1, A.nfiles), CLAY_TEXT_CONFIG({ .textColor = COL_DIM, .fontSize = 13 }));
-                /* pixel readout */
-                float iw, ih; disp_size(&iw, &ih);
-                float z = A.fit ? fit_zoom() : A.zoom;
-                float cx = A.viewer.x + A.viewer.width * 0.5f + (A.fit ? 0 : A.pan_x), cy = A.viewer.y + A.viewer.height * 0.5f + (A.fit ? 0 : A.pan_y);
-                int px = (int)floorf((A.mouse_x - cx) / z + iw * 0.5f), py = (int)floorf((A.mouse_y - cy) / z + ih * 0.5f);
-                if (px >= 0 && py >= 0 && px < (int)iw && py < (int)ih && A.mouse_y > A.viewer.y && A.mouse_y < A.viewer.y + A.viewer.height) {
-                    if (A.img.pixels && A.mip_view < 0) {
-                        const uint8_t *p = A.img.pixels + ((size_t)py * A.img.w + px) * 4;
-                        CLAY_TEXT(frame_str("(%d, %d)  rgba %d %d %d %d  #%02X%02X%02X%02X", px, py, p[0], p[1], p[2], p[3], p[0], p[1], p[2], p[3]),
-                                  CLAY_TEXT_CONFIG({ .textColor = COL_DIM, .fontSize = 13 }));
-                    } else {
+                int px, py; uint8_t c[4];
+                if (A.hover_idx >= 0 && A.hover_idx < A.nfiles) {
+                    CLAY_TEXT(frame_str("%s", A.files[A.hover_idx]), CLAY_TEXT_CONFIG({ .textColor = COL_TEXT, .fontSize = 13, .wrapMode = CLAY_TEXT_WRAP_NONE }));
+                } else if (view_pixel_at(A.mouse_x, A.mouse_y, &px, &py)) {
+                    if (pick_pixel(px, py, c))
+                        CLAY_TEXT(frame_str("(%d, %d)  rgba %d %d %d %d  #%02X%02X%02X%02X   right click = copy", px, py, c[0], c[1], c[2], c[3], c[0], c[1], c[2], c[3]),
+                                  CLAY_TEXT_CONFIG({ .textColor = COL_DIM, .fontSize = 13, .wrapMode = CLAY_TEXT_WRAP_NONE }));
+                    else
                         CLAY_TEXT(frame_str("(%d, %d)", px, py), CLAY_TEXT_CONFIG({ .textColor = COL_DIM, .fontSize = 13 }));
-                    }
                 }
             } else {
                 CLAY_TEXT(CLAY_STRING("No image"), CLAY_TEXT_CONFIG({ .textColor = COL_DIM, .fontSize = 13 }));
             }
         }
+
+        /* filmstrip along the bottom edge */
+        if (A.show_strip && A.nfiles > 0) build_strip(lw);
+        else A.hover_idx = -1;
     }
+}
+
+static void draw_thumb(Clay_BoundingBox b, int idx) {
+    sg_view v; int w, h;
+    if (!thumb_get(idx, &v, &w, &h)) return;
+    float rad[4] = { 3, 3, 3, 3 };
+    ui_quad(b.x, b.y, b.width, b.height, (fcolor){ 1, 1, 1, 1 }, rad, 0, 0, 1, 1, v, 0, 0.f, 0.f);
 }
 
 /* draws checkerboard + image inside the viewer's bounding box */
@@ -1535,6 +2234,7 @@ static char g_startup_path[1024];
 
 static void init(void) {
     sg_setup(&(sg_desc){ .environment = sglue_environment(), .logger.func = slog_func });
+    basis_init();
     renderer_init();
     font_init(&g_font);
 
@@ -1544,7 +2244,7 @@ static void init(void) {
                              (Clay_ErrorHandler){ clay_error, NULL });
     Clay_SetMeasureTextFunction(measure_text, NULL);
 
-    A.show_info = 0; A.filter = FILTER_AUTO; A.bg = BG_CHECKER; A.mip_view = -1; A.fit = 1; A.zoom = 1.f; A.playing = 1;
+    A.show_strip = 1; A.hover_idx = -1; A.show_info = 0; A.filter = FILTER_AUTO; A.bg = BG_CHECKER; A.mip_view = -1; A.fit = 1; A.zoom = 1.f; A.playing = 1;
     if (g_startup_path[0]) open_path(g_startup_path);
 }
 
@@ -1564,6 +2264,13 @@ static void frame(void) {
     }
 
     comp_poll();
+    thumbs_pump();
+    if (A.toast_t > 0.f) A.toast_t -= dt;
+    if (A.strip_follow && A.nfiles > 0) { A.strip_scroll = (float)A.cur * STRIP_PITCH - (lw - STRIP_PITCH) * 0.5f; A.strip_follow = 0; }
+    if (A.nfiles > 0) {
+        int fc = (int)((A.strip_scroll + lw * 0.5f) / STRIP_PITCH);
+        thumbs_focus(fc < 0 ? 0 : (fc >= A.nfiles ? A.nfiles - 1 : fc));
+    }
     Clay_SetLayoutDimensions((Clay_Dimensions){ lw, lh });
     Clay_SetPointerState((Clay_Vector2){ A.mouse_x, A.mouse_y }, A.mouse_down);
     Clay_BeginLayout();
@@ -1572,6 +2279,8 @@ static void frame(void) {
 
     Clay_ElementData vd = Clay_GetElementData(CLAY_ID("viewer"));
     if (vd.found) A.viewer = vd.boundingBox;
+    Clay_ElementData sd = Clay_GetElementData(CLAY_ID("strip"));
+    A.strip_box = sd.found ? sd.boundingBox : (Clay_BoundingBox){ 0, 1e9f, 0, 0 };
 
     r_begin(lw, lh, dpi);
     for (int32_t i = 0; i < cmds.length; i++) {
@@ -1586,7 +2295,10 @@ static void frame(void) {
                 R.scissor_on = 1; R.scissor[0] = (int)floorf(bb.x); R.scissor[1] = (int)floorf(bb.y);
                 R.scissor[2] = (int)ceilf(bb.width); R.scissor[3] = (int)ceilf(bb.height); break;
             case CLAY_RENDER_COMMAND_TYPE_SCISSOR_END: R.scissor_on = 0; break;
-            case CLAY_RENDER_COMMAND_TYPE_CUSTOM: draw_viewer(bb); break;
+            case CLAY_RENDER_COMMAND_TYPE_CUSTOM: {
+                void *cd = c->renderData.custom.customData;
+                if (cd == (void *)&A) draw_viewer(bb); else draw_thumb(bb, (int)((intptr_t)cd - 2));
+                break; }
             default: break;
         }
     }
@@ -1594,6 +2306,7 @@ static void frame(void) {
 }
 
 static void cleanup(void) {
+    g_ts_quit = 1;
     image_destroy(&A.img);
     sg_shutdown();
 }
@@ -1609,6 +2322,8 @@ static int pointer_over_button(action_t *out) {
 static int over_ui(void) {
     action_t a;
     if (pointer_over_button(&a)) return 1;
+    if (A.show_help) return 1;
+    if (A.page.on && Clay_PointerOver(CLAY_ID("page_panel"))) return 1;
     if (Clay_PointerOver(CLAY_ID("chan_strip"))) return 1;
     if (C.open && Clay_PointerOver(CLAY_ID("comp_panel"))) return 1;
     return 0;
@@ -1616,6 +2331,17 @@ static int over_ui(void) {
 
 /* returns 1 when the click hit panel/strip UI */
 static int ui_click(void) {
+    if (A.show_strip) {
+        for (int i = 0; i < A.nfiles; i++)
+            if (Clay_PointerOver(Clay_GetElementIdWithIndex(cs("thumb"), (uint32_t)i))) { if (i != A.cur) jump_file(i); return 1; }
+    }
+    if (A.page.on) {
+        if (Clay_PointerOver(Clay_GetElementId(cs("page_prev")))) { page_set_layer(A.page.layer - 1); return 1; }
+        if (Clay_PointerOver(Clay_GetElementId(cs("page_next")))) { page_set_layer(A.page.layer + 1); return 1; }
+        for (int i = 0; i < (int)A.page.h.layers && i < 24; i++)
+            if (Clay_PointerOver(Clay_GetElementIdWithIndex(cs("page_n"), (uint32_t)i))) { page_set_layer(i); return 1; }
+        if (Clay_PointerOver(CLAY_ID("page_panel"))) return 1;
+    }
     for (int i = 0; i < 5; i++)
         if (Clay_PointerOver(Clay_GetElementIdWithIndex(cs("chan"), (uint32_t)i))) { A.chan = i; return 1; }
     if (C.open) {
@@ -1650,7 +2376,7 @@ static void open_dialog(void) {
     OPENFILENAMEW ofn = {0};
     ofn.lStructSize = sizeof ofn;
     ofn.hwndOwner = (HWND)sapp_win32_get_hwnd();
-    ofn.lpstrFilter = L"Images\0*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.gif;*.psd;*.hdr;*.pic;*.ppm;*.pgm;*.pnm;*.dds;*.basis;*.ktx2\0All files\0*.*\0";
+    ofn.lpstrFilter = L"Images\0*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.gif;*.psd;*.hdr;*.pic;*.ppm;*.pgm;*.pnm;*.dds;*.basis;*.ktx2;*.axtp;*.page;*.pages;*.atlas\0All files\0*.*\0";
     ofn.lpstrFile = buf; ofn.nMaxFile = 1024;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (GetOpenFileNameW(&ofn)) {
@@ -1680,8 +2406,9 @@ static void event(const sapp_event *e) {
             A.mouse_x = e->mouse_x / dpi; A.mouse_y = e->mouse_y / dpi;
             Clay_SetPointerState((Clay_Vector2){ A.mouse_x, A.mouse_y }, true);
             if (e->mouse_button == SAPP_MOUSEBUTTON_LEFT) A.mouse_down = 1;
+            if (e->mouse_button == SAPP_MOUSEBUTTON_RIGHT && !over_ui()) copy_pixel_color((e->modifiers & SAPP_MODIFIER_CTRL) != 0);
             if ((e->mouse_button == SAPP_MOUSEBUTTON_LEFT || e->mouse_button == SAPP_MOUSEBUTTON_MIDDLE) && in_viewer(A.mouse_x, A.mouse_y)) {
-                if (!over_ui()) {
+                if (!over_ui() && !A.show_help) {
                     A.dragging = 1; A.drag_sx = A.mouse_x; A.drag_sy = A.mouse_y;
                     A.drag_ox = A.fit ? 0.f : A.pan_x; A.drag_oy = A.fit ? 0.f : A.pan_y;
                     if (e->mouse_button == SAPP_MOUSEBUTTON_LEFT) {
@@ -1700,6 +2427,7 @@ static void event(const sapp_event *e) {
             Clay_SetPointerState((Clay_Vector2){ A.mouse_x, A.mouse_y }, false);
             if (e->mouse_button == SAPP_MOUSEBUTTON_LEFT) {
                 A.mouse_down = 0;
+                if (A.show_help) { A.show_help = 0; A.dragging = 0; break; }
                 action_t a;
                 if (pointer_over_button(&a)) do_action(a);
                 else ui_click();
@@ -1708,6 +2436,10 @@ static void event(const sapp_event *e) {
             break;
 
         case SAPP_EVENTTYPE_MOUSE_SCROLL:
+            if (A.show_strip && A.nfiles > 0 && A.mouse_y >= A.strip_box.y) {
+                A.strip_scroll -= (e->scroll_y + e->scroll_x) * (float)STRIP_PITCH;
+                break;
+            }
             if (in_viewer(A.mouse_x, A.mouse_y)) {
                 if (e->modifiers & SAPP_MODIFIER_CTRL) { cycle_mip(e->scroll_y > 0 ? 1 : -1); break; }
                 float k = expf(e->scroll_y * 0.12f);
@@ -1738,8 +2470,12 @@ static void event(const sapp_event *e) {
                 case SAPP_KEYCODE_LEFT_BRACKET: cycle_mip(-1); break;
                 case SAPP_KEYCODE_RIGHT_BRACKET: cycle_mip(+1); break;
                 case SAPP_KEYCODE_O: open_dialog(); break;
+                case SAPP_KEYCODE_H: case SAPP_KEYCODE_F1: case SAPP_KEYCODE_SLASH: do_action(ACT_HELP); break;
+                case SAPP_KEYCODE_S: do_action(ACT_STRIP); break;
+                case SAPP_KEYCODE_COMMA: case SAPP_KEYCODE_UP: page_set_layer(A.page.layer - 1); break;
+                case SAPP_KEYCODE_PERIOD: case SAPP_KEYCODE_DOWN: page_set_layer(A.page.layer + 1); break;
                 case SAPP_KEYCODE_F11: sapp_toggle_fullscreen(); break;
-                case SAPP_KEYCODE_ESCAPE: if (sapp_is_fullscreen()) sapp_toggle_fullscreen(); else sapp_request_quit(); break;
+                case SAPP_KEYCODE_ESCAPE: if (A.show_help) A.show_help = 0; else if (sapp_is_fullscreen()) sapp_toggle_fullscreen(); else sapp_request_quit(); break;
                 default: break;
             }
             break;
@@ -1796,7 +2532,7 @@ sapp_desc sokol_main(int argc, char *argv[]) {
     return (sapp_desc){
         .init_cb = init, .frame_cb = frame, .cleanup_cb = cleanup, .event_cb = event,
         .width = 1100, .height = 680, .window_title = "Pitchuragi",
-        .high_dpi = true, .enable_dragndrop = true, .max_dropped_files = 1,
+        .high_dpi = true, .enable_dragndrop = true, .max_dropped_files = 1, .enable_clipboard = true, .clipboard_size = 256,
         .logger.func = slog_func,
         .icon = { .images = {
             { .width = 16, .height = 16, .pixels = { icon16, sizeof icon16 } },
