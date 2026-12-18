@@ -1,0 +1,8 @@
+build/
+third_party/
+src/gen_assets.h
+testdata/*.ktx2
+!testdata/kodim01.ktx2
+*.obj
+testdata/t_pic.bmp
+testdata/t_raw.dds
