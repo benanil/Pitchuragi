@@ -25,4 +25,4 @@ resolution 100/75/50/25 %, mipmaps, sRGB, and scope (this image / whole folder).
 CLI: `pitchuragi.exe --compress a.png b.jpg -f etc1s -q 70 -e 2 -s 50 [--no-mips] [--linear]`.
 
 ## Building from scratch
-`tools/fetch_deps.ps1` (clone deps) -> `cmake --preset default` -> `cmake --build build`. Encoder compiles once (about 40 files), then incremental.
+`git clone --recursive` (or `git submodule update --init`) -> `cmake --preset default` -> `cmake --build build`. Encoder compiles once (about 40 files), then incremental.

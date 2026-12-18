@@ -1,5 +1,4 @@
 build/
-third_party/
 src/gen_assets.h
 testdata/*.ktx2
 !testdata/kodim01.ktx2

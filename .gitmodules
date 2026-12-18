@@ -1,0 +1,15 @@
+[submodule "third_party/cslug"]
+	path = third_party/cslug
+	url = https://github.com/ShadowCurse/cslug.git
+[submodule "third_party/clay"]
+	path = third_party/clay
+	url = https://github.com/nicbarker/clay.git
+[submodule "third_party/sokol"]
+	path = third_party/sokol
+	url = https://github.com/floooh/sokol.git
+[submodule "third_party/stb"]
+	path = third_party/stb
+	url = https://github.com/nothings/stb.git
+[submodule "third_party/basis_universal"]
+	path = third_party/basis_universal
+	url = https://github.com/BinomialLLC/basis_universal.git

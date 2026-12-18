@@ -17,7 +17,7 @@ endif()
 set(TP ${CMAKE_SOURCE_DIR}/third_party)
 set(BASIS ${TP}/basis_universal)
 if(NOT EXISTS ${BASIS}/transcoder/basisu_transcoder.cpp)
-  message(FATAL_ERROR "third_party missing. Run: pwsh tools/fetch_deps.ps1")
+  message(FATAL_ERROR "third_party missing. Run: git submodule update --init")
 endif()
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
